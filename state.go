@@ -28,10 +28,15 @@ type RevenueSnapshot struct {
 	RefundedAmount int64        `json:"refundedAmount"`
 }
 
-func clampRefund(refunded, amount int64) int64 {
-	if amount < 0 {
-		amount = 0
+func nonNegative(v int64) int64 {
+	if v < 0 {
+		return 0
 	}
+	return v
+}
+
+func clampRefund(refunded, amount int64) int64 {
+	amount = nonNegative(amount)
 	if refunded < 0 {
 		return 0
 	}
@@ -42,6 +47,8 @@ func clampRefund(refunded, amount int64) int64 {
 }
 
 func snapshotFromRefund(amount, refunded int64) RevenueSnapshot {
+	amount = nonNegative(amount)
+	refunded = clampRefund(refunded, amount)
 	if refunded <= 0 {
 		return RevenueSnapshot{RevenueState: StatePaid, RefundedAmount: 0}
 	}
@@ -51,8 +58,9 @@ func snapshotFromRefund(amount, refunded int64) RevenueSnapshot {
 	return RevenueSnapshot{RevenueState: StatePartiallyRefunded, RefundedAmount: refunded}
 }
 
-// StripeRevenueState maps a Stripe charge (and optional dispute status) to a
-// normalized RevenueSnapshot.
+// StripeRevenueState maps a captured Stripe charge (and optional dispute status)
+// to a normalized RevenueSnapshot. For manual-capture charges where authorization
+// and capture are separate, use StripeChargeRevenueState.
 func StripeRevenueState(status string, amount, amountRefunded int64, refunded, disputed bool, disputeStatus *string) RevenueSnapshot {
 	if status == "pending" {
 		return RevenueSnapshot{RevenueState: StatePending, RefundedAmount: 0}
@@ -60,6 +68,7 @@ func StripeRevenueState(status string, amount, amountRefunded int64, refunded, d
 	if status != "succeeded" {
 		return RevenueSnapshot{RevenueState: StateFailed, RefundedAmount: 0}
 	}
+	amount = nonNegative(amount)
 	ref := clampRefund(amountRefunded, amount)
 	if refunded {
 		ref = amount
@@ -78,8 +87,25 @@ func StripeRevenueState(status string, amount, amountRefunded int64, refunded, d
 	return snap
 }
 
+// StripeChargeRevenueState maps a Stripe charge with explicit capture state and
+// captured amount so uncaptured authorizations are not recognized as revenue and
+// partial captures use amountCaptured as the revenue basis.
+func StripeChargeRevenueState(status string, captured bool, amountCaptured, amountRefunded int64, refunded, disputed bool, disputeStatus *string) RevenueSnapshot {
+	if status == "pending" {
+		return RevenueSnapshot{RevenueState: StatePending, RefundedAmount: 0}
+	}
+	if status != "succeeded" {
+		return RevenueSnapshot{RevenueState: StateFailed, RefundedAmount: 0}
+	}
+	if !captured {
+		return RevenueSnapshot{RevenueState: StatePending, RefundedAmount: 0}
+	}
+	return StripeRevenueState(status, amountCaptured, amountRefunded, refunded, disputed, disputeStatus)
+}
+
 // LemonSqueezyRevenueState maps a Lemon Squeezy order to a normalized RevenueSnapshot.
 func LemonSqueezyRevenueState(status string, total int64, refunded bool, refundedAmount int64) RevenueSnapshot {
+	total = nonNegative(total)
 	switch status {
 	case "pending":
 		return RevenueSnapshot{RevenueState: StatePending, RefundedAmount: 0}
@@ -91,20 +117,23 @@ func LemonSqueezyRevenueState(status string, total int64, refunded bool, refunde
 		return RevenueSnapshot{RevenueState: StateRefunded, RefundedAmount: total}
 	case "partial_refund":
 		r := clampRefund(refundedAmount, total)
-		if r < 1 && total > 0 {
-			r = 1
+		if r <= 0 {
+			return RevenueSnapshot{RevenueState: StateFailed, RefundedAmount: 0}
 		}
 		return snapshotFromRefund(total, r)
-	default:
+	case "paid":
 		if refunded && refundedAmount == 0 {
 			return RevenueSnapshot{RevenueState: StateRefunded, RefundedAmount: total}
 		}
 		return snapshotFromRefund(total, clampRefund(refundedAmount, total))
+	default:
+		return RevenueSnapshot{RevenueState: StateFailed, RefundedAmount: 0}
 	}
 }
 
 // PolarRevenueState maps a Polar order to a normalized RevenueSnapshot.
 func PolarRevenueState(status string, amount, refundedAmount int64) RevenueSnapshot {
+	amount = nonNegative(amount)
 	switch status {
 	case "pending":
 		return RevenueSnapshot{RevenueState: StatePending, RefundedAmount: 0}
@@ -112,8 +141,8 @@ func PolarRevenueState(status string, amount, refundedAmount int64) RevenueSnaps
 		return RevenueSnapshot{RevenueState: StateRefunded, RefundedAmount: amount}
 	case "partially_refunded":
 		r := clampRefund(refundedAmount, amount)
-		if r < 1 && amount > 0 {
-			r = 1
+		if r <= 0 {
+			return RevenueSnapshot{RevenueState: StateFailed, RefundedAmount: 0}
 		}
 		return snapshotFromRefund(amount, r)
 	case "paid":
@@ -135,12 +164,16 @@ func PaddleRevenueState(isPaid bool, amount int64, refunds []PaddleRefund) Reven
 	if !isPaid {
 		return RevenueSnapshot{RevenueState: StatePending, RefundedAmount: 0}
 	}
+	amount = nonNegative(amount)
 	var totalRefunded int64
 	for _, r := range refunds {
 		if r.Full {
 			return RevenueSnapshot{RevenueState: StateRefunded, RefundedAmount: amount}
 		}
 		if r.Amount > 0 {
+			if r.Amount >= amount-totalRefunded {
+				return RevenueSnapshot{RevenueState: StateRefunded, RefundedAmount: amount}
+			}
 			totalRefunded += r.Amount
 		}
 	}

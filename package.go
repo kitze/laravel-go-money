@@ -56,7 +56,6 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		cfg.MaxRateAgeDays = MaxExchangeRateAgeDays
 	}
 
-	p.cfg = cfg
 	p.fx = NewFXClient(FXConfig{
 		BaseURL:    cfg.FrankfurterBaseURL,
 		MaxAgeDays: cfg.MaxRateAgeDays,
@@ -64,6 +63,13 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		Store:      cfg.RateStore,
 		Now:        cfg.Now,
 	})
+	p.cfg = Config{
+		FrankfurterBaseURL: p.fx.baseURL,
+		MaxRateAgeDays:     p.fx.maxAgeDays,
+		HTTPClient:         p.fx.httpClient,
+		RateStore:          p.fx.store,
+		Now:                p.fx.now,
+	}
 
 	app.Services(p)
 	app.Services(p.fx)

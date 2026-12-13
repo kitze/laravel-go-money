@@ -1,6 +1,7 @@
 package money
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -87,10 +87,34 @@ func (r ConversionResult) IsHeld() bool {
 }
 
 // RateEntry stores a single daily FX observation expressed as 1 unit of Currency = RateToUSD USD.
+// ExactRateToUSD optionally preserves the exact rational or decimal string (e.g. "1/150")
+// to avoid binary floating-point inversion drift during monetary rounding.
 type RateEntry struct {
-	Currency  string    `json:"currency"`
-	Date      time.Time `json:"date"`
-	RateToUSD float64   `json:"rateToUsd"`
+	Currency       string    `json:"currency"`
+	Date           time.Time `json:"date"`
+	RateToUSD      float64   `json:"rateToUsd"`
+	ExactRateToUSD string    `json:"exactRateToUsd,omitempty"`
+}
+
+func rateEntryRational(r *RateEntry) (*big.Rat, bool) {
+	if r == nil {
+		return nil, false
+	}
+	if s := strings.TrimSpace(r.ExactRateToUSD); s != "" {
+		rat, ok := new(big.Rat).SetString(s)
+		if !ok || rat.Sign() <= 0 {
+			return nil, false
+		}
+		return rat, true
+	}
+	if math.IsNaN(r.RateToUSD) || math.IsInf(r.RateToUSD, 0) || r.RateToUSD <= 0 {
+		return nil, false
+	}
+	rat, ok := new(big.Rat).SetString(strconv.FormatFloat(r.RateToUSD, 'g', -1, 64))
+	if !ok || rat.Sign() <= 0 {
+		return nil, false
+	}
+	return rat, true
 }
 
 // RateLookup abstracts exchange-rate queries so batch converters, SQL stores,
@@ -110,12 +134,14 @@ type RateStore interface {
 type MemoryRateStore struct {
 	mu         sync.RWMutex
 	byCurrency map[string][]RateEntry
+	seenDates  map[string]map[time.Time]struct{}
 }
 
 // NewMemoryRateStore initializes an empty or pre-seeded in-memory RateStore.
 func NewMemoryRateStore(initial ...RateEntry) *MemoryRateStore {
 	s := &MemoryRateStore{
 		byCurrency: make(map[string][]RateEntry),
+		seenDates:  make(map[string]map[time.Time]struct{}),
 	}
 	if len(initial) > 0 {
 		_, _ = s.SaveRates(context.Background(), initial)
@@ -128,6 +154,13 @@ func (s *MemoryRateStore) SaveRates(_ context.Context, rates []RateEntry) (int, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.byCurrency == nil {
+		s.byCurrency = make(map[string][]RateEntry)
+	}
+	if s.seenDates == nil {
+		s.seenDates = make(map[string]map[time.Time]struct{})
+	}
+
 	inserted := 0
 	dirty := make(map[string]bool)
 	for _, r := range rates {
@@ -135,25 +168,35 @@ func (s *MemoryRateStore) SaveRates(_ context.Context, rates []RateEntry) (int, 
 		if err != nil {
 			continue
 		}
-		if math.IsNaN(r.RateToUSD) || math.IsInf(r.RateToUSD, 0) || r.RateToUSD <= 0 {
+		if r.Date.IsZero() {
 			continue
+		}
+		rat, ok := rateEntryRational(&r)
+		if !ok {
+			continue
+		}
+		rateFloat := r.RateToUSD
+		if math.IsNaN(rateFloat) || math.IsInf(rateFloat, 0) || rateFloat <= 0 {
+			rateFloat, _ = rat.Float64()
 		}
 		day := utcMidnight(r.Date)
-		entries := s.byCurrency[code]
-		exists := false
-		for _, e := range entries {
-			if e.Date.Equal(day) {
-				exists = true
-				break
+		dateSet := s.seenDates[code]
+		if dateSet == nil {
+			dateSet = make(map[time.Time]struct{}, len(s.byCurrency[code])+1)
+			for _, existing := range s.byCurrency[code] {
+				dateSet[existing.Date] = struct{}{}
 			}
+			s.seenDates[code] = dateSet
 		}
-		if exists {
+		if _, exists := dateSet[day]; exists {
 			continue
 		}
-		s.byCurrency[code] = append(entries, RateEntry{
-			Currency:  code,
-			Date:      day,
-			RateToUSD: r.RateToUSD,
+		dateSet[day] = struct{}{}
+		s.byCurrency[code] = append(s.byCurrency[code], RateEntry{
+			Currency:       code,
+			Date:           day,
+			RateToUSD:      rateFloat,
+			ExactRateToUSD: strings.TrimSpace(r.ExactRateToUSD),
 		})
 		dirty[code] = true
 		inserted++
@@ -174,7 +217,7 @@ func (s *MemoryRateStore) FindRateOnOrBefore(_ context.Context, currency string,
 	if err != nil {
 		return nil, nil
 	}
-	cutoff := utcMidnight(utcDay).UnixNano()
+	cutoff := utcMidnight(utcDay)
 
 	s.mu.RLock()
 	entries := s.byCurrency[code]
@@ -183,7 +226,7 @@ func (s *MemoryRateStore) FindRateOnOrBefore(_ context.Context, currency string,
 		return nil, nil
 	}
 	idx := sort.Search(len(entries), func(i int) bool {
-		return entries[i].Date.UnixNano() > cutoff
+		return entries[i].Date.After(cutoff)
 	})
 	if idx == 0 {
 		s.mu.RUnlock()
@@ -214,10 +257,7 @@ func utcDayNumber(t time.Time) int64 {
 	return utcMidnight(t).Unix() / 86400
 }
 
-// ConvertMinorWithRate converts minor units from srcCurrency to dstCurrency
-// using exact big.Rat arithmetic (half away from zero) with rate expressed as
-// 1 major unit of srcCurrency = rate major units of dstCurrency.
-func ConvertMinorWithRate(amountMinor int64, srcCurrency, dstCurrency string, rate float64) (int64, error) {
+func convertMinorWithRat(amountMinor int64, srcCurrency, dstCurrency string, rateRat *big.Rat) (int64, error) {
 	srcDec, err := DecimalPlaces(srcCurrency)
 	if err != nil {
 		return 0, err
@@ -226,13 +266,7 @@ func ConvertMinorWithRate(amountMinor int64, srcCurrency, dstCurrency string, ra
 	if err != nil {
 		return 0, err
 	}
-	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 {
-		return 0, ErrInvalidAmount
-	}
-	// Format rate cleanly via exact decimal shortest representation to avoid
-	// binary float noise like 1.1 -> 1.1000000000000000888...
-	rateRat, ok := new(big.Rat).SetString(strconv.FormatFloat(rate, 'g', -1, 64))
-	if !ok || rateRat.Sign() <= 0 {
+	if rateRat == nil || rateRat.Sign() <= 0 {
 		return 0, ErrInvalidAmount
 	}
 
@@ -243,6 +277,42 @@ func ConvertMinorWithRate(amountMinor int64, srcCurrency, dstCurrency string, ra
 
 	rounded := roundHalfAwayFromZero(val)
 	return bigIntToSafeInt64(rounded)
+}
+
+func validateRateRecord(rec *RateEntry, expectedCurrency string, utcDay time.Time, maxAgeDays int) (*big.Rat, *time.Time, HoldReason) {
+	if rec == nil {
+		return nil, nil, ReasonMissingRate
+	}
+	actual, err := NormalizeCurrency(rec.Currency)
+	if err != nil || actual != expectedCurrency || rec.Date.IsZero() {
+		return nil, nil, ReasonInvalidStoredValue
+	}
+	rd := utcMidnight(rec.Date)
+	ageDays := utcDayNumber(utcDay) - utcDayNumber(rd)
+	if ageDays < 0 || ageDays > int64(maxAgeDays) {
+		return nil, &rd, ReasonStaleRate
+	}
+	rat, ok := rateEntryRational(rec)
+	if !ok {
+		return nil, &rd, ReasonInvalidRate
+	}
+	return rat, &rd, ""
+}
+
+// ConvertMinorWithRate converts minor units from srcCurrency to dstCurrency
+// using exact big.Rat arithmetic (half away from zero) with rate expressed as
+// 1 major unit of srcCurrency = rate major units of dstCurrency.
+func ConvertMinorWithRate(amountMinor int64, srcCurrency, dstCurrency string, rate float64) (int64, error) {
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 {
+		return 0, ErrInvalidAmount
+	}
+	// Format rate cleanly via exact decimal shortest representation to avoid
+	// binary float noise like 1.1 -> 1.1000000000000000888...
+	rateRat, ok := new(big.Rat).SetString(strconv.FormatFloat(rate, 'g', -1, 64))
+	if !ok || rateRat.Sign() <= 0 {
+		return 0, ErrInvalidAmount
+	}
+	return convertMinorWithRat(amountMinor, srcCurrency, dstCurrency, rateRat)
 }
 
 // ConvertToUSD converts amountMinor in currency to USD cents using lookup and
@@ -279,47 +349,41 @@ func ConvertToUSD(ctx context.Context, lookup RateLookup, amountMinor int64, cur
 	if err != nil {
 		return USDConversionResult{}, err
 	}
-	if rateRec == nil {
-		return USDConversionResult{Status: StatusHold, Reason: ReasonMissingRate}, nil
+	rateRat, rd, reason := validateRateRecord(rateRec, upper, utcDay, maxAgeDays)
+	if reason != "" {
+		return USDConversionResult{Status: StatusHold, Reason: reason, RateDate: rd}, nil
 	}
 
-	ageDays := utcDayNumber(utcDay) - utcDayNumber(rateRec.Date)
-	rd := utcMidnight(rateRec.Date)
-	if ageDays < 0 || ageDays > int64(maxAgeDays) {
-		return USDConversionResult{Status: StatusHold, Reason: ReasonStaleRate, RateDate: &rd}, nil
-	}
-	if math.IsNaN(rateRec.RateToUSD) || math.IsInf(rateRec.RateToUSD, 0) || rateRec.RateToUSD <= 0 {
-		return USDConversionResult{Status: StatusHold, Reason: ReasonInvalidRate, RateDate: &rd}, nil
-	}
-
-	usdCents, err := ConvertMinorWithRate(amountMinor, upper, "USD", rateRec.RateToUSD)
+	usdCents, err := convertMinorWithRat(amountMinor, upper, "USD", rateRat)
 	if err != nil {
-		return USDConversionResult{Status: StatusHold, Reason: ReasonInvalidAmount, RateDate: &rd}, nil
+		return USDConversionResult{Status: StatusHold, Reason: ReasonInvalidAmount, RateDate: rd}, nil
 	}
-	return USDConversionResult{Status: StatusKnown, ValueInUSD: &usdCents, RateDate: &rd}, nil
+	return USDConversionResult{Status: StatusKnown, ValueInUSD: &usdCents, RateDate: rd}, nil
 }
 
 type frankfurterRate struct {
-	Date  string  `json:"date"`
-	Base  string  `json:"base"`
-	Quote string  `json:"quote"`
-	Rate  float64 `json:"rate"`
+	Date  string      `json:"date"`
+	Base  string      `json:"base"`
+	Quote string      `json:"quote"`
+	Rate  json.Number `json:"rate"`
 }
 
 // ParseFrankfurterRates parses a Frankfurter v2 /rates JSON array, filtering
 // non-ISO quote symbols (such as 4+ letter crypto codes), non-USD bases,
 // out-of-range dates, and non-positive/non-finite quotes, and inverting
-// 1 USD = X Quote into RateToUSD = 1 / X.
+// 1 USD = X Quote into exact rational RateToUSD = 1 / X.
 func ParseFrankfurterRates(raw []byte, from, to string) ([]RateEntry, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var list []frankfurterRate
-	if err := json.Unmarshal(raw, &list); err != nil {
+	if err := dec.Decode(&list); err != nil {
 		return nil, err
 	}
 	out := make([]RateEntry, 0, len(list))
 	for _, r := range list {
 		base := strings.ToUpper(strings.TrimSpace(r.Base))
-		quote := strings.ToUpper(strings.TrimSpace(r.Quote))
-		if base != "USD" || quote == "USD" || !currencyCodeRE.MatchString(quote) {
+		quote, err := NormalizeCurrency(r.Quote)
+		if base != "USD" || err != nil || quote == "USD" {
 			continue
 		}
 		if from != "" && r.Date < from {
@@ -328,23 +392,28 @@ func ParseFrankfurterRates(raw []byte, from, to string) ([]RateEntry, error) {
 		if to != "" && r.Date > to {
 			continue
 		}
-		if math.IsNaN(r.Rate) || math.IsInf(r.Rate, 0) || r.Rate <= 0 {
+		qRat, ok := new(big.Rat).SetString(strings.TrimSpace(r.Rate.String()))
+		if !ok || qRat.Sign() <= 0 {
 			continue
 		}
 		d, err := time.Parse("2006-01-02", r.Date)
 		if err != nil {
 			continue
 		}
+		inv := new(big.Rat).Inv(qRat)
+		invFloat, _ := inv.Float64()
+		if math.IsNaN(invFloat) || math.IsInf(invFloat, 0) || invFloat <= 0 {
+			continue
+		}
 		out = append(out, RateEntry{
-			Date:      d.UTC(),
-			Currency:  quote,
-			RateToUSD: 1.0 / r.Rate,
+			Date:           d.UTC(),
+			Currency:       quote,
+			RateToUSD:      invFloat,
+			ExactRateToUSD: inv.RatString(),
 		})
 	}
 	return out, nil
 }
-
-var dateOnlyRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 
 // FXConfig configures an FXClient.
 type FXConfig struct {
@@ -409,8 +478,10 @@ func (c *FXClient) MaxAgeDays() int { return c.maxAgeDays }
 
 // FetchRates downloads and parses Frankfurter v2 USD-base rates for [from, to] (YYYY-MM-DD).
 func (c *FXClient) FetchRates(ctx context.Context, from, to string) ([]RateEntry, error) {
-	if !dateOnlyRE.MatchString(from) || !dateOnlyRE.MatchString(to) || from > to {
-		return nil, errors.New("money: invalid FX rate date range (expected YYYY-MM-DD with from <= to)")
+	start, startErr := time.Parse("2006-01-02", from)
+	end, endErr := time.Parse("2006-01-02", to)
+	if len(from) != 10 || len(to) != 10 || startErr != nil || endErr != nil || start.After(end) {
+		return nil, errors.New("money: invalid FX rate date range (expected valid YYYY-MM-DD with from <= to)")
 	}
 	u, err := url.Parse(c.baseURL)
 	if err != nil {
@@ -516,39 +587,32 @@ func (c *FXClient) Convert(ctx context.Context, amt Amount, targetCurrency strin
 	}
 
 	utcDay := utcMidnight(txDate)
-	resolveRate := func(code string) (float64, *time.Time, HoldReason, error) {
+	resolveRate := func(code string) (*big.Rat, *time.Time, HoldReason, error) {
 		if code == "USD" {
-			return 1.0, nil, "", nil
+			return big.NewRat(1, 1), nil, "", nil
 		}
 		if c.store == nil {
-			return 0, nil, ReasonMissingRate, nil
+			return nil, nil, ReasonMissingRate, nil
 		}
 		rec, err := c.store.FindRateOnOrBefore(ctx, code, utcDay)
 		if err != nil {
-			return 0, nil, "", err
+			return nil, nil, "", err
 		}
-		if rec == nil {
-			return 0, nil, ReasonMissingRate, nil
+		rat, rd, reason := validateRateRecord(rec, code, utcDay, c.maxAgeDays)
+		if reason != "" {
+			return nil, rd, reason, nil
 		}
-		rd := utcMidnight(rec.Date)
-		age := utcDayNumber(utcDay) - utcDayNumber(rd)
-		if age < 0 || age > int64(c.maxAgeDays) {
-			return 0, &rd, ReasonStaleRate, nil
-		}
-		if math.IsNaN(rec.RateToUSD) || math.IsInf(rec.RateToUSD, 0) || rec.RateToUSD <= 0 {
-			return 0, &rd, ReasonInvalidRate, nil
-		}
-		return rec.RateToUSD, &rd, "", nil
+		return rat, rd, "", nil
 	}
 
-	srcToUSD, srcDate, srcReason, err := resolveRate(src)
+	srcRat, srcDate, srcReason, err := resolveRate(src)
 	if err != nil {
 		return ConversionResult{}, err
 	}
 	if srcReason != "" {
 		return ConversionResult{Status: StatusHold, Reason: srcReason, RateDate: srcDate}, nil
 	}
-	dstToUSD, dstDate, dstReason, err := resolveRate(dst)
+	dstRat, dstDate, dstReason, err := resolveRate(dst)
 	if err != nil {
 		return ConversionResult{}, err
 	}
@@ -557,20 +621,8 @@ func (c *FXClient) Convert(ctx context.Context, amt Amount, targetCurrency strin
 	}
 
 	// Exact rational cross rate: (srcToUSD / dstToUSD)
-	srcRat, ok1 := new(big.Rat).SetString(strconv.FormatFloat(srcToUSD, 'g', -1, 64))
-	dstRat, ok2 := new(big.Rat).SetString(strconv.FormatFloat(dstToUSD, 'g', -1, 64))
-	if !ok1 || !ok2 || dstRat.Sign() <= 0 {
-		return ConversionResult{Status: StatusHold, Reason: ReasonInvalidRate}, nil
-	}
-	srcDec, _ := DecimalPlaces(src)
-	dstDec, _ := DecimalPlaces(dst)
-
-	val := new(big.Rat).SetInt64(amt.Minor)
-	val.Mul(val, srcRat)
-	val.Quo(val, dstRat)
-	val.Mul(val, new(big.Rat).SetFrac(big.NewInt(pow10Int64(dstDec)), big.NewInt(pow10Int64(srcDec))))
-
-	minor, err := bigIntToSafeInt64(roundHalfAwayFromZero(val))
+	crossRat := new(big.Rat).Quo(srcRat, dstRat)
+	minor, err := convertMinorWithRat(amt.Minor, src, dst, crossRat)
 	if err != nil {
 		return ConversionResult{Status: StatusHold, Reason: ReasonInvalidAmount}, nil
 	}
